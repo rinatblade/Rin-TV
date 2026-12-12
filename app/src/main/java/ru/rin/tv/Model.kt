@@ -4,7 +4,8 @@ data class Channel(
     val name: String,
     val url: String,
     val logo: String?,
-    val group: String?
+    val group: String?,
+    val quality: Int = 0
 )
 
 data class InstalledPlaylist(
@@ -29,6 +30,24 @@ data class Found(
     val alive: Int
 ) {
     val percent: Int get() = if (tested == 0) 0 else alive * 100 / tested
+    val hd: Int get() = channels.count { it.quality >= 1080 }
+}
+
+object Quality {
+    private val px = Regex("(\\d{3,4})\\s*[pi]\\b")
+
+    /** Высота картинки по названию канала (0 — неизвестно). */
+    fun of(name: String): Int {
+        val l = name.lowercase()
+        px.find(l)?.let {
+            val v = it.groupValues[1].toInt()
+            if (v in 240..4320) return v
+        }
+        if (l.contains("4k") || l.contains("uhd") || l.contains("2160")) return 2160
+        if (l.contains("fhd") || l.contains("full hd")) return 1080
+        if (Regex("\\bhd\\b").containsMatchIn(l)) return 720
+        return 0
+    }
 }
 
 class Category(

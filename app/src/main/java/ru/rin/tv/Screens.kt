@@ -160,7 +160,8 @@ private fun ChannelRow(e: Entry, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    Categories.byId(e.catId).title,
+                    Categories.byId(e.catId).title +
+                        (if (e.channel.quality >= 720) " · ${e.channel.quality}p" else ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -223,7 +224,8 @@ fun SearchScreen(vm: MainViewModel) {
         when (val s = state) {
             is SearchState.Idle -> item {
                 Text(
-                    "Приложение само найдёт в интернете рабочие плейлисты, проверит их и покажет лучшие 5. " +
+                    "Приложение ищет плейлисты на множестве сайтов и в GitHub, проверяет, что каналы реально открываются, " +
+                        "отдаёт приоритет качеству 1080p и показывает не меньше 5 вариантов. " +
                         "Выберите нужный — он сразу установится, а каналы разложатся по категориям.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -274,6 +276,12 @@ private fun ResultCard(f: Found, installed: Boolean, onInstall: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.primary
             )
+            if (f.hd > 0) {
+                Text(
+                    "В качестве 1080p и выше: ${f.hd} каналов",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
             Spacer(Modifier.height(4.dp))
             if (installed) {
                 OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {

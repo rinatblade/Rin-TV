@@ -3,6 +3,7 @@
 package ru.rin.tv
 
 import android.app.Activity
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,15 +20,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+
+private fun qualityLabel(h: Int): String = when {
+    h == 0 -> "Авто"
+    h >= 2160 -> "4K (${h}p)"
+    h >= 1080 -> "${h}p · Full HD"
+    h >= 720 -> "${h}p · HD"
+    else -> "${h}p"
+}
 
 @Composable
 fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
@@ -36,6 +48,10 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
     var error by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(true) }
     var showUi by remember { mutableStateOf(true) }
+    var showQuality by remember { mutableStateOf(false) }
+    var qualities by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var selectedQ by remember { mutableIntStateOf(0) }
+    var curHeight by remember { mutableIntStateOf(0) }
 
     val player = remember {
         val http = DefaultHttpDataSource.Factory()
@@ -45,6 +61,8 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             .setReadTimeoutMs(15_000)
         ExoPlayer.Builder(ctx)
             .setMediaSourceFactory(DefaultMediaSourceFactory(http))
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
             .build()
     }
 
@@ -58,6 +76,22 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             override fun onPlayerError(e: PlaybackException) {
                 error = true
                 buffering = false
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val hs = HashSet<Int>()
+                for (g in tracks.groups) {
+                    if (g.type != C.TRACK_TYPE_VIDEO) continue
+                    for (i in 0 until g.length) {
+                        val h = g.getTrackFormat(i).height
+                        if (h > 0) hs.add(h)
+                    }
+                }
+                qualities = hs.sortedDescending()
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                curHeight = videoSize.height
             }
         }
         player.addListener(l)
@@ -79,14 +113,16 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         if (list.isEmpty()) return@LaunchedEffect
         error = false
         buffering = true
+        qualities = emptyList()
+        curHeight = 0
         player.setMediaItem(MediaItem.fromUri(list[idx].channel.url))
         player.prepare()
         player.playWhenReady = true
     }
 
-    LaunchedEffect(showUi, idx) {
-        if (showUi) {
-            delay(4000)
+    LaunchedEffect(showUi, idx, showQuality) {
+        if (showUi && !showQuality) {
+            delay(4500)
             showUi = false
         }
     }
@@ -97,6 +133,26 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         if (list.isEmpty()) return
         idx = (idx + delta + list.size) % list.size
         showUi = true
+    }
+
+    fun seek(forward: Boolean) {
+        showUi = true
+        if (!player.isCurrentMediaItemSeekable) {
+            Toast.makeText(ctx, "В прямом эфире перемотка недоступна", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (forward) player.seekForward() else player.seekBack()
+    }
+
+    fun setQuality(h: Int) {
+        selectedQ = h
+        val b = player.trackSelectionParameters.buildUpon()
+        if (h == 0) {
+            b.clearVideoSizeConstraints().setForceHighestSupportedBitrate(false)
+        } else {
+            b.setMaxVideoSize(Int.MAX_VALUE, h).setForceHighestSupportedBitrate(true)
+        }
+        player.trackSelectionParameters = b.build()
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -133,9 +189,11 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             ) {
                 Text("Канал не отвечает", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = { val i = idx; idx = i; error = false; player.prepare(); player.playWhenReady = true }) {
-                        Text("Повторить")
-                    }
+                    OutlinedButton(onClick = {
+                        error = false
+                        player.prepare()
+                        player.playWhenReady = true
+                    }) { Text("Повторить") }
                     Button(onClick = { go(1) }) { Text("Следующий канал") }
                 }
             }
@@ -159,24 +217,66 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                         maxLines = 1
                     )
                     Text(
-                        Categories.byId(list[idx].catId).title,
+                        Categories.byId(list[idx].catId).title +
+                            (if (curHeight > 0) " · сейчас ${curHeight}p" else ""),
                         color = Color(0xB3FFFFFF),
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
             }
-            Row(
+            Column(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(Color(0x99000000))
                     .navigationBarsPadding()
                     .padding(8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                FilledTonalButton(onClick = { go(-1) }) { Text("⏮  Предыдущий") }
-                FilledTonalButton(onClick = { go(1) }) { Text("Следующий  ⏭") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    FilledTonalButton(onClick = { seek(false) }) { Text("⏪ 10 с") }
+                    FilledTonalButton(onClick = { showQuality = true; showUi = true }) {
+                        Text("⚙ " + qualityLabel(selectedQ).substringBefore(" ·"))
+                    }
+                    FilledTonalButton(onClick = { seek(true) }) { Text("10 с ⏩") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    FilledTonalButton(onClick = { go(-1) }) { Text("⏮  Предыдущий") }
+                    FilledTonalButton(onClick = { go(1) }) { Text("Следующий  ⏭") }
+                }
             }
         }
+    }
+
+    if (showQuality) {
+        AlertDialog(
+            onDismissRequest = { showQuality = false },
+            confirmButton = { TextButton(onClick = { showQuality = false }) { Text("Закрыть") } },
+            title = { Text("Качество изображения") },
+            text = {
+                Column {
+                    (listOf(0) + qualities).forEach { h ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { setQuality(h); showQuality = false }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = selectedQ == h, onClick = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(qualityLabel(h))
+                        }
+                    }
+                    if (qualities.isEmpty()) {
+                        Text(
+                            "У этого канала один вариант качества или список ещё загружается.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        )
     }
 }

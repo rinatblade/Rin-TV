@@ -35,7 +35,8 @@ class Library(private val ctx: Context) {
                             o.getString("n"),
                             o.getString("u"),
                             if (o.isNull("l")) null else o.optString("l"),
-                            if (o.isNull("g")) null else o.optString("g")
+                            if (o.isNull("g")) null else o.optString("g"),
+                            o.optInt("q", 0)
                         )
                     )
                 }
@@ -72,6 +73,7 @@ class Library(private val ctx: Context) {
                         .put("u", c.url)
                         .put("l", c.logo ?: JSONObject.NULL)
                         .put("g", c.group ?: JSONObject.NULL)
+                        .put("q", c.quality)
                 )
             }
             file(changed.meta.id).writeText(arr.toString())
