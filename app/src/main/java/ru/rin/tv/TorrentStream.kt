@@ -70,6 +70,20 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         }
     }
 
+    private fun tuneInt(sp: SettingsPack, name: String, v: Int) {
+        try {
+            val e = settings_pack.int_types::class.java.getField(name).get(null) as settings_pack.int_types
+            sp.setInteger(e.swigValue(), v)
+        } catch (e: Throwable) { AppLog.log("TORRENT", "настройка $name недоступна") }
+    }
+
+    private fun tuneBool(sp: SettingsPack, name: String, v: Boolean) {
+        try {
+            val e = settings_pack.bool_types::class.java.getField(name).get(null) as settings_pack.bool_types
+            sp.setBoolean(e.swigValue(), v)
+        } catch (e: Throwable) { AppLog.log("TORRENT", "настройка $name недоступна") }
+    }
+
     private fun fillProxy(sp: SettingsPack, p: ProxyInfo?) {
         if (p != null && p.type == java.net.Proxy.Type.SOCKS) {
             sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.socks5.swigValue())
@@ -115,8 +129,19 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
             "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401"
         )
-        sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 400)
+        sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 800)
         sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), 4)
+        // Ускорение набора пиров и загрузки (имена проверяются на лету, чтобы не падать на разных версиях)
+        tuneInt(sp, "connection_speed", 300)
+        tuneInt(sp, "torrent_connect_boost", 100)
+        tuneInt(sp, "max_peerlist_size", 6000)
+        tuneInt(sp, "peer_connect_timeout", 6)
+        tuneInt(sp, "request_timeout", 8)
+        tuneInt(sp, "min_reconnect_time", 3)
+        tuneInt(sp, "max_out_request_queue", 800)
+        tuneInt(sp, "whole_pieces_threshold", 5)
+        tuneBool(sp, "announce_to_all_trackers", true)
+        tuneBool(sp, "announce_to_all_tiers", true)
         // error | storage | tracker | status | dht
         sp.setInteger(settings_pack.int_types.alert_mask.swigValue(), 0x459)
         sp.setString(settings_pack.string_types.listen_interfaces.swigValue(), "0.0.0.0:6881")
@@ -288,19 +313,20 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         val last = ((off + size - 1) / pl).toInt()
         val ext = fs.filePath(idx).substringAfterLast('.', "mp4").lowercase(Locale.ROOT)
 
-        // Приоритет началу файла и концу (индекс контейнера)
-        val headPieces = maxOf(4, ((8L shl 20) / pl).toInt())
-        for (k in 0 until headPieces) {
+        // Стартовый буфер ~30 МБ, приоритет началу файла и концу (индекс контейнера)
+        val total = last - first + 1
+        val need = maxOf(3, ((30L shl 20) / pl).toInt()).coerceAtMost(total)
+        val minNeed = maxOf(2, ((10L shl 20) / pl).toInt()).coerceAtMost(need)
+        for (k in 0 until need) {
             val p = first + k
-            if (p <= last) hnd.setPieceDeadline(p, 200 + k * 150)
+            hnd.setPieceDeadline(p, 100 + k * 60)
         }
-        for (k in 0 until 2) {
+        val tailN = maxOf(2, ((3L shl 20) / pl).toInt())
+        for (k in 0 until tailN) {
             val p = last - k
-            if (p >= first) hnd.setPieceDeadline(p, 3000 + k * 300)
+            if (p >= first + need) hnd.setPieceDeadline(p, 2000 + k * 200)
         }
 
-        // Ждём стартовый буфер (~5 МБ)
-        val need = maxOf(3, ((5L shl 20) / pl).toInt()).coerceAtMost(last - first + 1)
         val t2 = System.currentTimeMillis()
         lastLog = 0L
         while (!closed) {
@@ -320,16 +346,23 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 AppLog.log("TORRENT", "Данные не идут за $sec с — включаю обход блокировок")
                 if (ProxyManager.active != null) proxyListener(ProxyManager.active) else ProxyManager.findAndActivate("данные торрента не идут")
             }
+            val mb = have.toLong() * pl / 1048576
+            val needMb = need.toLong() * pl / 1048576
             state.value = StreamState(
-                "Буферизация ${have * 100 / need}% · пиров: $peers · $speed КБ/с" +
+                "Буферизация $mb из $needMb МБ · пиров: $peers · ${if (speed >= 1024) "%.1f МБ/с".format(speed / 1024.0) else "$speed КБ/с"}" +
                     (lastProblem?.let { "\n$it" } ?: ""),
                 have.toFloat() / need, null
             )
             if (have >= need) break
-            if (sec > 180) {
+            // Если 30 МБ набираются слишком долго — стартуем с 10 МБ, остальное догрузится в фоне
+            if (sec >= 75 && have >= minNeed) {
+                AppLog.log("TORRENT", "Старт с неполным буфером: $have/$need кусков за $sec с")
+                break
+            }
+            if (sec > 240) {
                 return fail("Слишком медленная раздача: буфер не набрался.")
             }
-            Thread.sleep(500)
+            Thread.sleep(300)
         }
         if (closed) return
 
@@ -371,6 +404,7 @@ class StreamServer(
     private val ss = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     val port: Int get() = ss.localPort
     @Volatile private var stopped = false
+    @Volatile private var lastAhead = -1
 
     fun start() {
         Thread {
@@ -400,10 +434,14 @@ class StreamServer(
                 Thread.sleep(150)
             }
         }
-        // упреждающая загрузка вперёд
-        for (k in 1..12) {
-            val q = p0 + k
-            if (q <= lastPiece && !h.havePiece(q)) h.setPieceDeadline(q, 1500 + k * 400)
+        // упреждающая загрузка вперёд (~30 МБ)
+        if (p0 != lastAhead) {
+            lastAhead = p0
+            val ahead = maxOf(8, ((30L shl 20) / pieceLen).toInt()).coerceAtMost(200)
+            for (k in 1..ahead) {
+                val q = p0 + k
+                if (q <= lastPiece && !h.havePiece(q)) h.setPieceDeadline(q, 800 + k * 120)
+            }
         }
     }
 

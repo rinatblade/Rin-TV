@@ -27,10 +27,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
 
 private fun qualityLabel(h: Int): String = when {
@@ -39,6 +41,14 @@ private fun qualityLabel(h: Int): String = when {
     h >= 1080 -> "${h}p · Full HD"
     h >= 720 -> "${h}p · HD"
     else -> "${h}p"
+}
+
+private fun fmtTime(ms: Long): String {
+    val t = (ms / 1000).coerceAtLeast(0)
+    val h = t / 3600
+    val m = (t % 3600) / 60
+    val sec = t % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
 }
 
 @Composable
@@ -53,6 +63,11 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
     var selectedQ by remember { mutableIntStateOf(0) }
     var curHeight by remember { mutableIntStateOf(0) }
     var errCode by remember { mutableStateOf("") }
+    var posMs by remember { mutableLongStateOf(0L) }
+    var durMs by remember { mutableLongStateOf(0L) }
+    var bufMs by remember { mutableLongStateOf(0L) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragFrac by remember { mutableFloatStateOf(0f) }
 
     val player = remember {
         val http = DefaultHttpDataSource.Factory()
@@ -60,11 +75,21 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
-        ExoPlayer.Builder(ctx)
+        val b = ExoPlayer.Builder(ctx)
             .setMediaSourceFactory(DefaultMediaSourceFactory(http))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
-            .build()
+        if (list.getOrNull(start)?.catId == "movies") {
+            // Фильм из торрента: большой буфер, чтобы не останавливался при просмотре
+            b.setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(40_000, 180_000, 3_000, 10_000)
+                    .setTargetBufferBytes(96 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(false)
+                    .build()
+            )
+        }
+        b.build()
     }
 
     DisposableEffect(player) {
@@ -107,6 +132,18 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         }
     }
 
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val prev = view.keepScreenOn
+        view.keepScreenOn = true
+        val w = (ctx as? Activity)?.window
+        w?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            view.keepScreenOn = prev
+            w?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     DisposableEffect(Unit) {
         val window = (ctx as? Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -127,8 +164,20 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         player.playWhenReady = true
     }
 
-    LaunchedEffect(showUi, idx, showQuality) {
-        if (showUi && !showQuality) {
+    LaunchedEffect(player) {
+        while (true) {
+            if (!dragging) {
+                posMs = player.currentPosition.coerceAtLeast(0L)
+                val d = player.duration
+                durMs = if (d == C.TIME_UNSET || d < 0) 0L else d
+                bufMs = player.bufferedPosition.coerceAtLeast(0L)
+            }
+            delay(400)
+        }
+    }
+
+    LaunchedEffect(showUi, idx, showQuality, dragging) {
+        if (showUi && !showQuality && !dragging) {
             delay(4500)
             showUi = false
         }
@@ -255,6 +304,23 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (durMs > 0 && player.isCurrentMediaItemSeekable) {
+                    val frac = if (dragging) dragFrac else (posMs.toFloat() / durMs).coerceIn(0f, 1f)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtTime(if (dragging) (dragFrac * durMs).toLong() else posMs), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        Slider(
+                            value = frac,
+                            onValueChange = { dragging = true; dragFrac = it; showUi = true },
+                            onValueChangeFinished = {
+                                player.seekTo((dragFrac * durMs).toLong())
+                                posMs = (dragFrac * durMs).toLong()
+                                dragging = false
+                            },
+                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                        )
+                        Text(fmtTime(durMs), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     FilledTonalButton(onClick = { seek(false) }) { Text("⏪ 10 с") }
                     FilledTonalButton(onClick = { showQuality = true; showUi = true }) {

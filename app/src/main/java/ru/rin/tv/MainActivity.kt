@@ -7,7 +7,15 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -83,15 +91,43 @@ private fun Root(vm: MainViewModel) {
                 }
             }
 
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "🎬" to "Фильмы", "📋" to "Плейлисты", "🎨" to "Стиль", "🛠" to "Журнал")
-                items.forEachIndexed { i, (icon, label) ->
-                    NavigationBarItem(
-                        selected = tab == i,
-                        onClick = { tab = i },
-                        icon = { Text(icon, fontSize = 20.sp) },
-                        label = { Text(label, maxLines = 1, fontSize = 10.sp) }
-                    )
+            Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
+                Row(
+                    Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "🎬" to "Фильмы", "📋" to "Плейлисты", "🎨" to "Стиль", "🛠" to "Журнал")
+                    items.forEachIndexed { i, (icon, label) ->
+                        val sel = tab == i
+                        var fs by remember(label) { mutableStateOf(11f) }
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { tab = i }
+                                .padding(horizontal = 1.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (sel) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent)
+                                    .padding(horizontal = 14.dp, vertical = 2.dp)
+                            ) { Text(icon, fontSize = 20.sp) }
+                            Text(
+                                label,
+                                fontSize = fs.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Clip,
+                                color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                onTextLayout = { r -> if (r.hasVisualOverflow && fs > 7f) fs -= 0.5f }
+                            )
+                        }
+                    }
                 }
             }
         }
