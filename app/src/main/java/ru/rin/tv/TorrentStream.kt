@@ -11,6 +11,7 @@ import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.FileErrorAlert
 import org.libtorrent4j.alerts.ListenFailedAlert
+import org.libtorrent4j.alerts.ListenSucceededAlert
 import org.libtorrent4j.alerts.TorrentErrorAlert
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.Sha1Hash
@@ -43,6 +44,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     @Volatile private var closed = false
     @Volatile private var alertHandle: TorrentHandle? = null
     @Volatile private var lastProblem: String? = null
+    @Volatile private var listening = false
+    private val sha: Sha1Hash by lazy { Sha1Hash.parseHex(r.hash) }
     private var session: SessionManager? = null
     private var server: StreamServer? = null
     private var worker: Thread? = null
@@ -56,7 +59,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 fillProxy(sp, p)
                 s.applySettings(sp)
                 AppLog.log("TORRENT", "Прокси применён к торрент-движку: ${p?.label ?: "выключен"}")
-                alertHandle?.forceReannounce()
+                try { s.find(sha)?.forceReannounce() } catch (e: Throwable) { AppLog.log("TORRENT", "forceReannounce: ${e.message}") }
             } catch (e: Throwable) {
                 AppLog.log("TORRENT", "Не удалось применить прокси: ${e.javaClass.simpleName} ${e.message}")
             }
@@ -112,7 +115,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), 4)
         // error | storage | tracker | status | dht
         sp.setInteger(settings_pack.int_types.alert_mask.swigValue(), 0x459)
-        fillProxy(sp, ProxyManager.active)
+        sp.setString(settings_pack.string_types.listen_interfaces.swigValue(), "0.0.0.0:6881")
+        fillProxy(sp, if (ProxyManager.mode == ProxyManager.Mode.ALWAYS) ProxyManager.active else null)
 
         val s = SessionManager()
         s.addListener(object : AlertListener {
@@ -121,7 +125,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 try {
                     val name = a.javaClass.simpleName
                     when (a) {
-                        is AddTorrentAlert -> alertHandle = a.handle()
+                        is ListenSucceededAlert -> listening = true
                         is TorrentErrorAlert, is FileErrorAlert, is ListenFailedAlert -> lastProblem = a.message()
                         else -> {}
                     }
@@ -138,14 +142,32 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         ProxyManager.listeners.add(proxyListener)
         state.value = StreamState("Подключаюсь к раздаче…", 0f, null)
 
+        // На некоторых Android первое открытие порта падает с «Permission denied» — пробуем запасные варианты
+        val fallbacks = listOf("0.0.0.0:6881", "0.0.0.0:0", "0.0.0.0:6889,[::]:6889")
+        var fi = 0
+        var waited = 0
+        while (!closed && !listening && fi < fallbacks.size) {
+            Thread.sleep(500)
+            waited += 500
+            if (listening) break
+            if (waited >= 1500) {
+                waited = 0
+                val spl = SettingsPack()
+                spl.setString(settings_pack.string_types.listen_interfaces.swigValue(), fallbacks[fi])
+                s.applySettings(spl)
+                AppLog.log("TORRENT", "Порт не открылся, пробую listen_interfaces=${fallbacks[fi]}")
+                fi++
+            }
+        }
+        AppLog.log("TORRENT", if (listening) "Порт для входящих соединений открыт" else "Порт так и не открылся — работаю только на исходящих")
+
         s.download(r.magnet(), dir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
-        val sha = Sha1Hash.parseHex(r.hash)
         AppLog.log("TORRENT", "Магнет добавлен, жду handle")
 
         var h: TorrentHandle? = null
         val t0 = System.currentTimeMillis()
         while (!closed && h == null) {
-            h = alertHandle ?: try { s.find(sha) } catch (e: Exception) { null }
+            h = try { s.find(sha) } catch (e: Exception) { null }
             if (h != null && !h.isValid) h = null
             if (h == null) {
                 if (System.currentTimeMillis() - t0 > 30_000) {
@@ -160,18 +182,24 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         // Метаданные
         var ti: TorrentInfo? = null
         val t1 = System.currentTimeMillis()
-        var proxyTried = ProxyManager.active != null
+        var proxyTried = ProxyManager.mode == ProxyManager.Mode.ALWAYS && ProxyManager.active != null
         var lastLog = 0L
         while (!closed && ti == null) {
+            val hh = try { s.find(sha) } catch (e: Exception) { null }
+            if (hh == null || !hh.isValid) {
+                AppLog.log("TORRENT", "Раздача пропала из сессии")
+                return fail("Раздача была удалена движком. ${lastProblem ?: ""}")
+            }
+            h = hh
             val cand = try {
-                h.torrentFile()
+                hh.torrentFile()
             } catch (e: Exception) {
                 null
             }
             if (cand != null && try { cand.isValid && cand.numFiles() > 0 } catch (e: Exception) { false }) {
                 ti = cand
             } else {
-                val st = try { h.status() } catch (e: Exception) { null }
+                val st = try { h.status() } catch (e: Exception) { AppLog.log("TORRENT", "status(): ${e.message}"); null }
                 val peers = st?.numPeers() ?: 0
                 val seeds = st?.numSeeds() ?: 0
                 val sec = (System.currentTimeMillis() - t1) / 1000
@@ -184,8 +212,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                     proxyTried = true
                     state.value = StreamState("Нет пиров — включаю обход блокировок…", 0f, null)
                     AppLog.log("TORRENT", "Нет пиров за ${sec} с — включаю обход блокировок")
-                    ProxyManager.findAndActivate("нет пиров у торрента")
-                    try { h.forceReannounce() } catch (e: Throwable) {}
+                    if (ProxyManager.active != null) proxyListener(ProxyManager.active) else ProxyManager.findAndActivate("нет пиров у торрента")
                 }
                 if (sec > 180) {
                     return fail(
@@ -263,7 +290,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 proxyTried = true
                 state.value = StreamState("Данные не идут — включаю обход блокировок…", 0f, null)
                 AppLog.log("TORRENT", "Данные не идут за $sec с — включаю обход блокировок")
-                ProxyManager.findAndActivate("данные торрента не идут")
+                if (ProxyManager.active != null) proxyListener(ProxyManager.active) else ProxyManager.findAndActivate("данные торрента не идут")
             }
             state.value = StreamState(
                 "Буферизация ${have * 100 / need}% · пиров: $peers · $speed КБ/с" +
