@@ -66,7 +66,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         state.value = StreamState("Подключаюсь к раздаче…", 0f, null)
 
         s.download(r.magnet(), dir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
-        val sha = Sha1Hash(r.hash)
+        val sha = Sha1Hash.parseHex(r.hash)
 
         var h: TorrentHandle? = null
         val t0 = System.currentTimeMillis()
@@ -114,7 +114,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         if (idx < 0) return fail("В этой раздаче нет видеофайла")
 
         val n = fs.numFiles()
-        val prios = Array(n) { if (it == idx) Priority.NORMAL else Priority.IGNORE }
+        val prios = Array(n) { if (it == idx) Priority.SEVEN else Priority.IGNORE }
         h.prioritizeFiles(prios)
 
         val pl = ti.pieceLength()
