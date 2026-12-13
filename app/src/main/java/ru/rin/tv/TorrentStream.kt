@@ -2,8 +2,17 @@ package ru.rin.tv
 
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.libtorrent4j.AlertListener
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
+import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.alerts.AddTorrentAlert
+import org.libtorrent4j.alerts.Alert
+import org.libtorrent4j.alerts.FileErrorAlert
+import org.libtorrent4j.alerts.ListenFailedAlert
+import org.libtorrent4j.alerts.TorrentErrorAlert
+import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
@@ -32,6 +41,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     val state = MutableStateFlow(StreamState("Запуск…", 0f, null))
 
     @Volatile private var closed = false
+    @Volatile private var alertHandle: TorrentHandle? = null
+    @Volatile private var lastProblem: String? = null
     private var session: SessionManager? = null
     private var server: StreamServer? = null
     private var worker: Thread? = null
@@ -60,8 +71,30 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         dir.deleteRecursively()
         dir.mkdirs()
 
+        val sp = SettingsPack()
+        sp.setString(
+            settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
+            "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401"
+        )
+        sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 400)
+        sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), 4)
+
         val s = SessionManager()
-        s.start()
+        s.addListener(object : AlertListener {
+            override fun types(): IntArray? = null
+            override fun alert(a: Alert<*>) {
+                try {
+                    when (a) {
+                        is AddTorrentAlert -> alertHandle = a.handle()
+                        is TorrentErrorAlert, is FileErrorAlert, is ListenFailedAlert -> lastProblem = a.message()
+                        else -> {}
+                    }
+                } catch (e: Exception) {
+                    // не мешаем работе сессии
+                }
+            }
+        })
+        s.start(SessionParams(sp))
         session = s
         state.value = StreamState("Подключаюсь к раздаче…", 0f, null)
 
@@ -71,9 +104,12 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         var h: TorrentHandle? = null
         val t0 = System.currentTimeMillis()
         while (!closed && h == null) {
-            h = s.find(sha)
+            h = alertHandle ?: try { s.find(sha) } catch (e: Exception) { null }
+            if (h != null && !h.isValid) h = null
             if (h == null) {
-                if (System.currentTimeMillis() - t0 > 30_000) return fail("Не удалось добавить раздачу")
+                if (System.currentTimeMillis() - t0 > 30_000) {
+                    return fail("Не удалось добавить раздачу. ${lastProblem ?: ""}")
+                }
                 Thread.sleep(300)
             }
         }
@@ -83,16 +119,29 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         var ti: TorrentInfo? = null
         val t1 = System.currentTimeMillis()
         while (!closed && ti == null) {
-            ti = try {
+            val cand = try {
                 h.torrentFile()
             } catch (e: Exception) {
                 null
             }
-            if (ti == null) {
-                val peers = try { h.status().numPeers() } catch (e: Exception) { 0 }
+            if (cand != null && try { cand.isValid && cand.numFiles() > 0 } catch (e: Exception) { false }) {
+                ti = cand
+            } else {
+                val st = try { h.status() } catch (e: Exception) { null }
+                val peers = st?.numPeers() ?: 0
+                val seeds = st?.numSeeds() ?: 0
                 val sec = (System.currentTimeMillis() - t1) / 1000
-                if (sec > 150) return fail("Нет раздающих (сидов): метаданные не получены. Выберите раздачу с большим числом сидов.")
-                state.value = StreamState("Получаю данные раздачи… пиров: $peers · ${sec} с", 0f, null)
+                if (sec > 180) {
+                    return fail(
+                        "Не удалось получить данные раздачи за 3 минуты (пиров: $peers). " +
+                            "Возможно, трекеры и DHT блокируются провайдером — попробуйте VPN или другую раздачу. ${lastProblem ?: ""}"
+                    )
+                }
+                state.value = StreamState(
+                    "Получаю данные раздачи… пиров: $peers, сидов: $seeds · $sec с" +
+                        (lastProblem?.let { "\n$it" } ?: ""),
+                    0f, null
+                )
                 Thread.sleep(500)
             }
         }
@@ -147,7 +196,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             val speed = st.downloadRate() / 1024
             val peers = st.numPeers()
             state.value = StreamState(
-                "Буферизация ${have * 100 / need}% · пиров: $peers · $speed КБ/с",
+                "Буферизация ${have * 100 / need}% · пиров: $peers · $speed КБ/с" +
+                    (lastProblem?.let { "\n$it" } ?: ""),
                 have.toFloat() / need, null
             )
             if (have >= need) break

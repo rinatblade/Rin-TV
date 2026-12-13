@@ -52,6 +52,7 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
     var qualities by remember { mutableStateOf<List<Int>>(emptyList()) }
     var selectedQ by remember { mutableIntStateOf(0) }
     var curHeight by remember { mutableIntStateOf(0) }
+    var errCode by remember { mutableStateOf("") }
 
     val player = remember {
         val http = DefaultHttpDataSource.Factory()
@@ -74,6 +75,7 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             }
 
             override fun onPlayerError(e: PlaybackException) {
+                errCode = e.errorCodeName
                 error = true
                 buffering = false
             }
@@ -187,7 +189,22 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Канал не отвечает", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                val movie = list.getOrNull(idx)?.catId == "movies"
+                Text(
+                    if (movie) "Не удалось воспроизвести файл" else "Канал не отвечает",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (movie) {
+                    Text(
+                        "Возможно, формат или звук (DTS/AC3, HEVC) не поддерживается устройством. Попробуйте раздачу в .mp4 / H.264.",
+                        color = Color(0xB3FFFFFF),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                if (errCode.isNotEmpty()) {
+                    Text(errCode, color = Color(0x80FFFFFF), style = MaterialTheme.typography.bodySmall)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = {
                         error = false
