@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,7 +29,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import java.util.Locale
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -41,6 +46,60 @@ private fun qualityLabel(h: Int): String = when {
     h >= 1080 -> "${h}p · Full HD"
     h >= 720 -> "${h}p · HD"
     else -> "${h}p"
+}
+
+class TrackOpt(val label: String, val group: Tracks.Group?, val index: Int, val selected: Boolean, val supported: Boolean)
+
+private fun codecName(mime: String?, codecs: String?): String {
+    val m = (mime ?: "").lowercase(Locale.ROOT)
+    val c = (codecs ?: "").lowercase(Locale.ROOT)
+    return when {
+        "eac3-joc" in m || "ec-3" in c || "eac3" in m -> "E-AC3"
+        "ac3" in m || "ac-3" in c -> "AC3"
+        "truehd" in m -> "TrueHD"
+        "vnd.dts.hd" in m -> "DTS-HD"
+        "dts" in m -> "DTS"
+        "mp4a" in c || "aac" in m -> "AAC"
+        "opus" in m -> "Opus"
+        "vorbis" in m -> "Vorbis"
+        "flac" in m -> "FLAC"
+        "mpeg" in m && "audio" in m -> "MP3"
+        "alac" in m -> "ALAC"
+        "raw" in m || "pcm" in m -> "PCM"
+        else -> m.substringAfter('/').uppercase(Locale.ROOT)
+    }
+}
+
+private fun langName(l: String?): String {
+    if (l.isNullOrBlank() || l == "und") return ""
+    return try {
+        val n = Locale.forLanguageTag(l).getDisplayLanguage(Locale("ru"))
+        if (n.isBlank() || n == l) l else n.replaceFirstChar { it.uppercase() }
+    } catch (e: Exception) { l }
+}
+
+private fun buildOpts(tracks: Tracks, type: Int): List<TrackOpt> {
+    val out = ArrayList<TrackOpt>()
+    var n = 0
+    for (g in tracks.groups) {
+        if (g.type != type) continue
+        for (i in 0 until g.length) {
+            n++
+            val f = g.getTrackFormat(i)
+            val parts = ArrayList<String>()
+            val lab = f.label?.takeIf { it.isNotBlank() }
+            if (lab != null) parts.add(lab)
+            val ln = langName(f.language)
+            if (ln.isNotEmpty() && (lab == null || !lab.contains(ln, true))) parts.add(ln)
+            if (type == C.TRACK_TYPE_AUDIO) {
+                parts.add(codecName(f.sampleMimeType, f.codecs))
+                if (f.channelCount > 0) parts.add(when (f.channelCount) { 1 -> "моно"; 2 -> "2.0"; 6 -> "5.1"; 8 -> "7.1"; else -> "${f.channelCount} кан." })
+            }
+            val title = if (parts.isEmpty()) "Дорожка $n" else parts.joinToString(" · ")
+            out.add(TrackOpt(title, g, i, g.isTrackSelected(i), g.isTrackSupported(i)))
+        }
+    }
+    return out
 }
 
 private fun fmtTime(ms: Long): String {
@@ -68,6 +127,12 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
     var bufMs by remember { mutableLongStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragFrac by remember { mutableFloatStateOf(0f) }
+    var audioOpts by remember { mutableStateOf<List<TrackOpt>>(emptyList()) }
+    var textOpts by remember { mutableStateOf<List<TrackOpt>>(emptyList()) }
+    var showAudio by remember { mutableStateOf(false) }
+    var showPlayers by remember { mutableStateOf(false) }
+    var external by remember { mutableStateOf(false) }
+    var prefPlayer by remember { mutableStateOf(ExternalPlayers.preferred(ctx)) }
 
     val player = remember {
         val http = DefaultHttpDataSource.Factory()
@@ -75,7 +140,10 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
-        val b = ExoPlayer.Builder(ctx)
+        val rf = DefaultRenderersFactory(ctx)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
+        val b = ExoPlayer.Builder(ctx, rf)
             .setMediaSourceFactory(DefaultMediaSourceFactory(http))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
@@ -119,6 +187,13 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                     }
                 }
                 qualities = hs.sortedDescending()
+                audioOpts = buildOpts(tracks, C.TRACK_TYPE_AUDIO)
+                textOpts = buildOpts(tracks, C.TRACK_TYPE_TEXT)
+                if (audioOpts.isNotEmpty()) {
+                    AppLog.log("PLAYER", "Аудиодорожки: " + audioOpts.joinToString("; ") {
+                        it.label + (if (it.selected) " [играет]" else "") + (if (!it.supported) " [НЕ ПОДДЕРЖИВАЕТСЯ]" else "")
+                    })
+                }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -159,6 +234,12 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         qualities = emptyList()
         curHeight = 0
         AppLog.log("PLAYER", "Открываю: ${list[idx].channel.name} (${list[idx].channel.url.substringAfter("://").take(60)})")
+        val pf = ExternalPlayers.preferred(ctx)
+        if (list[idx].catId == "movies" && pf != ExternalPlayers.BUILTIN) {
+            external = ExternalPlayers.launch(ctx, pf, list[idx].channel.url, list[idx].channel.name)
+            if (external) { buffering = false; return@LaunchedEffect }
+        }
+        external = false
         player.setMediaItem(MediaItem.fromUri(list[idx].channel.url))
         player.prepare()
         player.playWhenReady = true
@@ -200,6 +281,43 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         if (forward) player.seekForward() else player.seekBack()
     }
 
+    fun pickTrack(o: TrackOpt) {
+        val g = o.group ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(g.type, false)
+            .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, o.index))
+            .build()
+        AppLog.log("PLAYER", "Выбрана дорожка: ${o.label}")
+    }
+
+    fun textOff() {
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+    }
+
+    fun choosePlayer(id: String) {
+        ExternalPlayers.setPreferred(ctx, id)
+        prefPlayer = id
+        showPlayers = false
+        val e = list.getOrNull(idx) ?: return
+        if (id == ExternalPlayers.BUILTIN) {
+            if (external) {
+                external = false
+                player.setMediaItem(MediaItem.fromUri(e.channel.url))
+                player.prepare()
+                player.playWhenReady = true
+            }
+        } else {
+            player.pause()
+            external = ExternalPlayers.launch(ctx, id, e.channel.url, e.channel.name)
+            if (!external) {
+                ExternalPlayers.setPreferred(ctx, ExternalPlayers.BUILTIN)
+                prefPlayer = ExternalPlayers.BUILTIN
+                player.play()
+            }
+        }
+    }
+
     fun setQuality(h: Int) {
         selectedQ = h
         val b = player.trackSelectionParameters.buildUpon()
@@ -233,11 +351,29 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                 ) { showUi = !showUi }
         )
 
-        if (buffering && !error) {
+        if (external) {
+            Column(
+                Modifier.align(Alignment.Center).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Фильм открыт в плеере: ${ExternalPlayers.nameOf(prefPlayer)}", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Загрузка идёт, пока этот экран открыт. Когда закончите смотреть, вернитесь сюда и нажмите «Назад».",
+                    color = Color(0xB3FFFFFF), style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = { choosePlayer(prefPlayer) }) { Text("Открыть снова") }
+                    Button(onClick = { choosePlayer(ExternalPlayers.BUILTIN) }) { Text("Во встроенном") }
+                }
+            }
+        }
+
+        if (buffering && !error && !external) {
             CircularProgressIndicator(Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.primary)
         }
 
-        if (error) {
+        if (error && !external) {
             Column(
                 Modifier.align(Alignment.Center).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -294,6 +430,8 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
+                TextButton(onClick = { showAudio = true; showUi = true }) { Text("🎧 Озвучка", color = Color.White) }
+                TextButton(onClick = { showPlayers = true; showUi = true }) { Text("▶ Плеер", color = Color.White) }
             }
             Column(
                 Modifier
@@ -363,6 +501,95 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+            }
+        )
+    }
+
+    if (showAudio) {
+        AlertDialog(
+            onDismissRequest = { showAudio = false },
+            confirmButton = { TextButton(onClick = { showAudio = false }) { Text("Закрыть") } },
+            title = { Text("Озвучка и субтитры") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Звук (озвучка)", style = MaterialTheme.typography.titleSmall)
+                    if (audioOpts.isEmpty()) {
+                        Text(
+                            "Дорожки ещё не загружены или в файле одна.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    audioOpts.forEach { o ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { pickTrack(o); showAudio = false }.padding(vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = o.selected, onClick = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(o.label + if (!o.supported) "  ⚠ не поддерживается" else "")
+                        }
+                    }
+                    if (textOpts.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("Субтитры", style = MaterialTheme.typography.titleSmall)
+                        Row(
+                            Modifier.fillMaxWidth().clickable { textOff(); showAudio = false }.padding(vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = textOpts.none { it.selected }, onClick = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Выключены")
+                        }
+                        textOpts.forEach { o ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable { pickTrack(o); showAudio = false }.padding(vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = o.selected, onClick = null)
+                                Spacer(Modifier.width(10.dp))
+                                Text(o.label)
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    if (showPlayers) {
+        AlertDialog(
+            onDismissRequest = { showPlayers = false },
+            confirmButton = { TextButton(onClick = { showPlayers = false }) { Text("Закрыть") } },
+            title = { Text("Чем воспроизводить") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    val rows = buildList {
+                        add(Triple(ExternalPlayers.BUILTIN, "Встроенный Rin-TV", true))
+                        ExternalPlayers.known.forEach { add(Triple(it.id, it.title, ExternalPlayers.installed(ctx, it))) }
+                        add(Triple(ExternalPlayers.CHOOSER, "Другой — выбрать из списка Android…", true))
+                    }
+                    rows.forEach { (id, name, ok) ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable {
+                                if (ok) choosePlayer(id) else Toast.makeText(ctx, "$name не установлен", Toast.LENGTH_SHORT).show()
+                            }.padding(vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = prefPlayer == id, onClick = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                name + if (!ok) "  (не установлен)" else "",
+                                color = if (ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Text(
+                        "Выбор запоминается и применяется к фильмам из торрентов. Внешний плеер получает поток прямо из приложения.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         )
