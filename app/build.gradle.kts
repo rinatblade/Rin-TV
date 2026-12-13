@@ -13,6 +13,9 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -65,4 +68,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.6.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    implementation("org.libtorrent4j:libtorrent4j:2.0.1-7")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.0.1-7")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.0.1-7")
 }

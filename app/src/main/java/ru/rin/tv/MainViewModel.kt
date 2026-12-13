@@ -18,6 +18,13 @@ sealed interface SearchState {
     class Failed(val message: String) : SearchState
 }
 
+sealed interface MovieState {
+    object Idle : MovieState
+    object Loading : MovieState
+    class Done(val outcome: MovieOutcome) : MovieState
+    class Failed(val message: String) : MovieState
+}
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("rintv", 0)
     private val library = Library(app)
@@ -30,6 +37,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val searchCategory = MutableStateFlow("tv")
 
     private var searchJob: Job? = null
+
+    val movies = MutableStateFlow<MovieState>(MovieState.Idle)
+    private var movieJob: Job? = null
+
+    fun searchMovies(query: String) {
+        if (query.isBlank()) return
+        movieJob?.cancel()
+        movieJob = viewModelScope.launch {
+            movies.value = MovieState.Loading
+            try {
+                val out = withContext(Dispatchers.IO) { TorrentSearch.search(query) }
+                movies.value = if (out.sites.all { it.count == null }) {
+                    MovieState.Failed("Ни один трекер не отвечает. Проверьте интернет (часть трекеров может быть заблокирована у провайдера — попробуйте VPN).")
+                } else {
+                    MovieState.Done(out)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                movies.value = MovieState.Failed("Ошибка поиска: ${e.message ?: "неизвестная"}")
+            }
+        }
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {

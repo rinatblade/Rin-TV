@@ -43,6 +43,7 @@ private class PlayRequest(val list: List<Entry>, val index: Int)
 private fun Root(vm: MainViewModel) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var play by remember { mutableStateOf<PlayRequest?>(null) }
+    var stream by remember { mutableStateOf<TorrentResult?>(null) }
     val playlists by vm.playlists.collectAsState()
     val entries = remember(playlists) { buildEntries(playlists) }
     val watchList = rememberLazyListState()
@@ -73,13 +74,14 @@ private fun Root(vm: MainViewModel) {
                         play = PlayRequest(list, i)
                     }
                     1 -> SearchScreen(vm)
-                    2 -> PlaylistsScreen(vm)
+                    2 -> MoviesScreen(vm) { stream = it }
+                    3 -> PlaylistsScreen(vm)
                     else -> StyleScreen(vm)
                 }
             }
 
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "📋" to "Плейлисты", "🎨" to "Стиль")
+                val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "🎬" to "Фильмы", "📋" to "Плейлисты", "🎨" to "Стиль")
                 items.forEachIndexed { i, (icon, label) ->
                     NavigationBarItem(
                         selected = tab == i,
@@ -93,6 +95,9 @@ private fun Root(vm: MainViewModel) {
 
         play?.let { req ->
             PlayerScreen(req.list, req.index) { play = null }
+        }
+        stream?.let { r ->
+            TorrentStreamHost(r) { stream = null }
         }
     }
 }
