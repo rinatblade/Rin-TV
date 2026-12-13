@@ -114,7 +114,9 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         if (idx < 0) return fail("В этой раздаче нет видеофайла")
 
         val n = fs.numFiles()
-        val prios = Array(n) { if (it == idx) Priority.SEVEN else Priority.IGNORE }
+        val wanted = Priority.values().filter { it != Priority.IGNORE && it.name != "UNKNOWN" }
+            .maxByOrNull { it.ordinal } ?: Priority.IGNORE
+        val prios = Array(n) { if (it == idx) wanted else Priority.IGNORE }
         h.prioritizeFiles(prios)
 
         val pl = ti.pieceLength()
