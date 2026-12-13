@@ -230,6 +230,65 @@ object TorrentSearch {
         return out
     }
 
+    // ---------------------------------------------------------------- Свои трекеры (адрес вводится вручную)
+
+    private fun parseMagnets(html: String, host: String): List<TorrentResult> {
+        val re = Regex("magnet:\\?xt=urn:btih:([0-9A-Za-z]{32,40})([^\"'<>\\s]*)")
+        val anchorRe = Regex("<a\\s[^>]*>([^<]{4,200})</a>")
+        val sizeRe = Regex("(\\d+(?:[.,]\\d+)?)\\s*(GB|MB|GiB|MiB|ГБ|МБ)", RegexOption.IGNORE_CASE)
+        val seedRe = Regex("(?:seed|сид)[^0-9<]{0,20}(\\d{1,6})", RegexOption.IGNORE_CASE)
+        val out = LinkedHashMap<String, TorrentResult>()
+        for (m in re.findAll(html)) {
+            var hash = m.groupValues[1]
+            if (hash.length == 32) hash = base32ToHex(hash) ?: continue
+            if (hash.length != 40) continue
+            val dn = Regex("dn=([^&\"'<>\\s]+)").find(m.groupValues[2])?.groupValues?.get(1)?.let {
+                try { java.net.URLDecoder.decode(it, "UTF-8") } catch (e: Exception) { it }
+            }
+            val from = maxOf(0, m.range.first - 900)
+            val before = html.substring(from, m.range.first)
+            val around = html.substring(from, minOf(html.length, m.range.last + 400))
+            val title = dn ?: anchorRe.findAll(before).lastOrNull()?.groupValues?.get(1) ?: "Раздача ${hash.take(8)}"
+            val size = sizeRe.find(around)?.value ?: ""
+            val seeds = seedRe.find(around)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            val key = hash.lowercase(Locale.ROOT)
+            if (key !in out) out[key] = make(title, host, seeds, size, hash)
+        }
+        return out.values.toList()
+    }
+
+    private fun customSite(site: String, enc: String): List<TorrentResult>? {
+        var base = site.trim()
+        if (!base.startsWith("http://") && !base.startsWith("https://")) base = "https://$base"
+        val host = base.substringAfter("://").substringBefore('/')
+        val e = enc.replace("+", "%20")
+        val urls = if (base.contains("{q}")) {
+            listOf(base.replace("{q}", enc))
+        } else {
+            val b = base.trimEnd('/')
+            listOf(
+                "$b/search?q=$enc", "$b/?s=$enc", "$b/search/$e", "$b/browse.php?search=$enc",
+                "$b/index.php?search=$enc", "$b/search.php?q=$enc", "$b/?q=$enc",
+                "$b/search/0/0/000/0/$e", "$b/tracker.php?nm=$enc"
+            )
+        }
+        var anyPage = false
+        for (u in urls) {
+            val html = Net.getText(u, 4_000_000L) ?: continue
+            anyPage = true
+            val res = parseMagnets(html, host)
+            if (res.isNotEmpty()) {
+                AppLog.log("SEARCH", "Свой трекер $host: найдено ${res.size} (${u.substringAfter("://").take(70)})")
+                return res
+            }
+        }
+        AppLog.log(
+            "SEARCH",
+            "Свой трекер $host: " + if (anyPage) "страницы открылись, но магнит-ссылок нет (нужен вход или другой адрес — задайте шаблон поиска с {q})" else "сайт недоступен"
+        )
+        return if (anyPage) emptyList() else null
+    }
+
     // ---------------------------------------------------------------- Jackett / Prowlarr (RuTracker, Kinozal, NNM-Club...)
 
     private fun torznab(q: String, enc: String): List<TorrentResult>? {
@@ -293,6 +352,10 @@ object TorrentSearch {
         sources.add("BTDigg" to { btdig(q, enc) })
         sources.add("Nyaa" to { nyaa(q, enc) })
         if (Sources.torznabUrl.isNotBlank()) sources.add("Jackett" to { torznab(q, enc) })
+        for (site in ProxyManager.customSites.value) {
+            val label = "Свой: " + site.substringAfter("://").substringBefore('/').take(28)
+            sources.add(label to { customSite(site, enc) })
+        }
 
         AppLog.log("SEARCH", "Фильм: «$q», источников: ${sources.size}, прокси: ${ProxyManager.status.value}")
         val parts = sources.map { (name, f) ->

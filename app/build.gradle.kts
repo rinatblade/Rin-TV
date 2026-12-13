@@ -10,7 +10,7 @@ android {
     defaultConfig {
         applicationId = "ru.rin.tv"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 29
         versionCode = 1
         versionName = "1.0"
     }
@@ -75,7 +75,7 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.6.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    implementation("org.libtorrent4j:libtorrent4j:2.0.1-7")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.0.1-7")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.0.1-7")
+    implementation("org.libtorrent4j:libtorrent4j:2.1.0-34")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-34")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-34")
 }

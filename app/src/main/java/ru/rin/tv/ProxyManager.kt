@@ -45,6 +45,7 @@ object ProxyManager {
     @Volatile var manual: ProxyInfo? = null
     val status = MutableStateFlow("Напрямую")
     val modeFlow = MutableStateFlow(Mode.AUTO)
+    val customSites = MutableStateFlow<List<String>>(emptyList())
     val listeners = CopyOnWriteArrayList<(ProxyInfo?) -> Unit>()
 
     private var prefs: SharedPreferences? = null
@@ -71,6 +72,7 @@ object ProxyManager {
         mode = try { Mode.valueOf(p.getString("mode", "AUTO") ?: "AUTO") } catch (e: Exception) { Mode.AUTO }
         modeFlow.value = mode
         manual = parse(p.getString("manual", "") ?: "")
+        customSites.value = (p.getString("custom_sites", "") ?: "").split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         Sources.torznabUrl = p.getString("tz_url", "") ?: ""
         Sources.torznabKey = p.getString("tz_key", "") ?: ""
         if (mode == Mode.ALWAYS) Thread { findAndActivate("режим «Всегда»") }.start()
@@ -109,6 +111,26 @@ object ProxyManager {
         prefs?.edit()?.putString("manual", text.trim())?.apply()
         AppLog.log("VPN", if (p == null) "Свой прокси удалён" else "Свой прокси сохранён: ${p.label}")
         return true
+    }
+
+    private fun saveSites(list: List<String>) {
+        customSites.value = list
+        prefs?.edit()?.putString("custom_sites", list.joinToString("\n"))?.apply()
+    }
+
+    /** Добавляет свой торрент-трекер: адрес сайта или шаблон поиска с {q}. */
+    fun addCustomSite(text: String): Boolean {
+        val t = text.trim()
+        if (t.length < 4 || t.contains(' ')) return false
+        if (t in customSites.value) return true
+        saveSites(customSites.value + t)
+        AppLog.log("SOURCES", "Добавлен свой трекер: $t")
+        return true
+    }
+
+    fun removeCustomSite(text: String) {
+        saveSites(customSites.value.filter { it != text })
+        AppLog.log("SOURCES", "Удалён свой трекер: $text")
     }
 
     fun saveTorznab(url: String, key: String) {

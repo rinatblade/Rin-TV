@@ -45,6 +45,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     @Volatile private var alertHandle: TorrentHandle? = null
     @Volatile private var lastProblem: String? = null
     @Volatile private var listening = false
+    @Volatile private var localMode = false
+    private var localSocks: LocalSocks? = null
     private val sha: Sha1Hash by lazy { Sha1Hash.parseHex(r.hash) }
     private var session: SessionManager? = null
     private var server: StreamServer? = null
@@ -53,7 +55,9 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     private val alertCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val proxyListener: (ProxyInfo?) -> Unit = { p ->
         val s = session
-        if (s != null) {
+        if (localMode) {
+            AppLog.log("TORRENT", "Работаю через локальный SOCKS — внешний прокси к торренту не применяю")
+        } else if (s != null) {
             try {
                 val sp = SettingsPack()
                 fillProxy(sp, p)
@@ -142,24 +146,47 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         ProxyManager.listeners.add(proxyListener)
         state.value = StreamState("Подключаюсь к раздаче…", 0f, null)
 
-        // На некоторых Android первое открытие порта падает с «Permission denied» — пробуем запасные варианты
-        val fallbacks = listOf("0.0.0.0:6881", "0.0.0.0:0", "0.0.0.0:6889,[::]:6889")
-        var fi = 0
+        // На некоторых Android движок не может перечислить сетевые интерфейсы («enum_if: Permission denied»)
+        // и не открывает порт. Сначала даём ему шанс, потом пробуем явный интерфейс, потом локальный SOCKS.
         var waited = 0
-        while (!closed && !listening && fi < fallbacks.size) {
-            Thread.sleep(500)
-            waited += 500
+        var step = 0
+        while (!closed && !listening && step < 3) {
+            Thread.sleep(250)
+            waited += 250
             if (listening) break
             if (waited >= 1500) {
                 waited = 0
-                val spl = SettingsPack()
-                spl.setString(settings_pack.string_types.listen_interfaces.swigValue(), fallbacks[fi])
-                s.applySettings(spl)
-                AppLog.log("TORRENT", "Порт не открылся, пробую listen_interfaces=${fallbacks[fi]}")
-                fi++
+                step++
+                if (step == 1) {
+                    val spl = SettingsPack()
+                    spl.setString(settings_pack.string_types.listen_interfaces.swigValue(), "0.0.0.0:6881")
+                    s.applySettings(spl)
+                    AppLog.log("TORRENT", "Порт не открылся, пробую listen_interfaces=0.0.0.0:6881")
+                } else if (step == 2) {
+                    try {
+                        val ls = LocalSocks()
+                        ls.start()
+                        localSocks = ls
+                        localMode = true
+                        val spp = SettingsPack()
+                        fillProxy(spp, ProxyInfo(java.net.Proxy.Type.SOCKS, "127.0.0.1", ls.port))
+                        s.applySettings(spp)
+                        AppLog.log("TORRENT", "Порт всё ещё закрыт — включаю локальный SOCKS5 127.0.0.1:${ls.port} (TCP+UDP)")
+                    } catch (e: Throwable) {
+                        AppLog.log("TORRENT", "Локальный SOCKS не запустился: ${e.javaClass.simpleName} ${e.message}")
+                    }
+                }
             }
         }
-        AppLog.log("TORRENT", if (listening) "Порт для входящих соединений открыт" else "Порт так и не открылся — работаю только на исходящих")
+        if (!listening && localMode) {
+            var w = 0
+            while (!closed && !listening && w < 3000) { Thread.sleep(250); w += 250 }
+        }
+        AppLog.log(
+            "TORRENT",
+            if (listening) "Порт для входящих соединений открыт" + (if (localMode) " (через локальный SOCKS)" else "")
+            else "Порт так и не открылся — работаю только на исходящих"
+        )
 
         s.download(r.magnet(), dir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
         AppLog.log("TORRENT", "Магнет добавлен, жду handle")
@@ -208,7 +235,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                     AppLog.log("TORRENT", "Метаданные: ${sec} с, пиров=$peers, сидов=$seeds")
                 }
                 // Нет пиров — включаем обход блокировок автоматически
-                if (!proxyTried && sec >= 40 && peers == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
+                if (!proxyTried && !localMode && sec >= 40 && peers == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
                     proxyTried = true
                     state.value = StreamState("Нет пиров — включаю обход блокировок…", 0f, null)
                     AppLog.log("TORRENT", "Нет пиров за ${sec} с — включаю обход блокировок")
@@ -287,7 +314,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 lastLog = System.currentTimeMillis()
                 AppLog.log("TORRENT", "Буфер: $have/$need кусков, пиров=$peers, скорость=${speed} КБ/с, ${sec} с")
             }
-            if (!proxyTried && sec >= 60 && have == 0 && speed == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
+            if (!proxyTried && !localMode && sec >= 60 && have == 0 && speed == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
                 proxyTried = true
                 state.value = StreamState("Данные не идут — включаю обход блокировок…", 0f, null)
                 AppLog.log("TORRENT", "Данные не идут за $sec с — включаю обход блокировок")
@@ -324,6 +351,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         AppLog.log("TORRENT", "Закрыто, временные файлы удаляются")
         Thread {
             try { srv?.stop() } catch (e: Exception) {}
+            try { localSocks?.stop() } catch (e: Exception) {}
             try { s?.stop() } catch (e: Exception) {}
             try { dir.deleteRecursively() } catch (e: Exception) {}
         }.start()

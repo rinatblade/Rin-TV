@@ -32,6 +32,10 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
     var qf by rememberSaveable { mutableStateOf("all") }
     val state by vm.movies.collectAsState()
     val net by ProxyManager.status.collectAsState()
+    val sites by ProxyManager.customSites.collectAsState()
+    var showSites by rememberSaveable { mutableStateOf(false) }
+    var newSite by rememberSaveable { mutableStateOf("") }
+    val ctx = LocalContext.current
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -56,6 +60,57 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
                 enabled = query.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) { Text("Искать на торрент-трекерах") }
+        }
+
+        item {
+            TextButton(onClick = { showSites = !showSites }) {
+                Text((if (showSites) "▾" else "▸") + " Свои торрент-трекеры (${sites.size})")
+            }
+        }
+        if (showSites) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Введите адрес сайта трекера (например rutor.info) или шаблон поиска с {q}, " +
+                                "например https://site.org/search?q={q}. Поиск по такому сайту будет идти вместе с остальными. " +
+                                "Нужны сайты, где в результатах видны magnet-ссылки; закрытым трекерам лучше подойдёт Jackett во вкладке «Журнал».",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = newSite,
+                            onValueChange = { newSite = it },
+                            singleLine = true,
+                            label = { Text("Адрес трекера или шаблон с {q}") },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        Button(
+                            onClick = {
+                                if (ProxyManager.addCustomSite(newSite)) {
+                                    newSite = ""
+                                } else {
+                                    android.widget.Toast.makeText(ctx, "Неверный адрес", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Добавить") }
+                        sites.forEach { site ->
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(site, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                TextButton(onClick = { ProxyManager.removeCustomSite(site) }) {
+                                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         when (val s = state) {
