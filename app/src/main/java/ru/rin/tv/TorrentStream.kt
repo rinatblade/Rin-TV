@@ -229,6 +229,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             }
         }
         if (closed || ti == null) return
+        val hnd: TorrentHandle = h ?: return
         AppLog.log("TORRENT", "Метаданные получены: файлов ${ti.numFiles()}, размер куска ${ti.pieceLength()}")
 
         // Выбор видеофайла
@@ -251,7 +252,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         val wanted = Priority.values().filter { it != Priority.IGNORE && it.name != "UNKNOWN" }
             .maxByOrNull { it.ordinal } ?: Priority.IGNORE
         val prios = Array(n) { if (it == idx) wanted else Priority.IGNORE }
-        h.prioritizeFiles(prios)
+        hnd.prioritizeFiles(prios)
 
         val pl = ti.pieceLength()
         val off = fs.fileOffset(idx)
@@ -264,11 +265,11 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         val headPieces = maxOf(4, ((8L shl 20) / pl).toInt())
         for (k in 0 until headPieces) {
             val p = first + k
-            if (p <= last) h.setPieceDeadline(p, 200 + k * 150)
+            if (p <= last) hnd.setPieceDeadline(p, 200 + k * 150)
         }
         for (k in 0 until 2) {
             val p = last - k
-            if (p >= first) h.setPieceDeadline(p, 3000 + k * 300)
+            if (p >= first) hnd.setPieceDeadline(p, 3000 + k * 300)
         }
 
         // Ждём стартовый буфер (~5 МБ)
@@ -277,8 +278,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         lastLog = 0L
         while (!closed) {
             var have = 0
-            for (k in 0 until need) if (h.havePiece(first + k)) have++
-            val st = h.status()
+            for (k in 0 until need) if (hnd.havePiece(first + k)) have++
+            val st = hnd.status()
             val speed = st.downloadRate() / 1024
             val peers = st.numPeers()
             val sec = (System.currentTimeMillis() - t2) / 1000
@@ -306,7 +307,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         if (closed) return
 
         val file = File(dir, fs.filePath(idx))
-        val srv = StreamServer(h, file, off, size, pl, last, ext)
+        val srv = StreamServer(hnd, file, off, size, pl, last, ext)
         srv.start()
         server = srv
         AppLog.log("TORRENT", "Буфер готов, локальный сервер на порту ${srv.port}, запускаю плеер")
