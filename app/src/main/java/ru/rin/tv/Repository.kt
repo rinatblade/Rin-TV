@@ -24,7 +24,19 @@ import java.util.concurrent.atomic.AtomicInteger
 object Net {
     const val UA = "Mozilla/5.0 (Linux; Android 13) RinTV/1.0"
 
+    /** Клиент без прокси: для загрузки списков прокси и проверок. */
+    val direct: OkHttpClient = OkHttpClient.Builder()
+        .proxy(java.net.Proxy.NO_PROXY)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(40, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    /** Основной клиент: идёт через встроенный обход блокировок, когда он включён. */
     val client: OkHttpClient = OkHttpClient.Builder()
+        .proxySelector(ProxyManager.selector)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(40, TimeUnit.SECONDS)
@@ -52,16 +64,26 @@ object Net {
         return out.toString("UTF-8")
     }
 
+    private fun shortUrl(u: String) = u.substringAfter("://").replace(Regex("apikey=[^&]+"), "apikey=***").take(80)
+
     /** Блокирующая загрузка текста; вызывать только из фонового потока. */
-    fun getText(url: String, maxBytes: Long = 12_000_000L): String? {
+    fun getText(url: String, maxBytes: Long = 12_000_000L): String? = fetch(client, url, maxBytes)
+
+    fun getTextDirect(url: String, maxBytes: Long = 12_000_000L): String? = fetch(direct, url, maxBytes)
+
+    private fun fetch(c: OkHttpClient, url: String, maxBytes: Long): String? {
         return try {
             val req = Request.Builder().url(url).header("User-Agent", UA).build()
-            client.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) return null
+            c.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) {
+                    AppLog.log("NET", "HTTP ${r.code} ${shortUrl(url)}")
+                    return null
+                }
                 val body = r.body ?: return null
                 readLimited(body.byteStream(), maxBytes)
             }
         } catch (e: Exception) {
+            AppLog.log("NET", "ОШИБКА ${shortUrl(url)}: ${e.javaClass.simpleName} ${e.message?.take(80) ?: ""}")
             null
         }
     }

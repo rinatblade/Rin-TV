@@ -20,7 +20,7 @@ sealed interface SearchState {
 
 sealed interface MovieState {
     object Idle : MovieState
-    object Loading : MovieState
+    class Loading(val message: String) : MovieState
     class Done(val outcome: MovieOutcome) : MovieState
     class Failed(val message: String) : MovieState
 }
@@ -45,17 +45,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (query.isBlank()) return
         movieJob?.cancel()
         movieJob = viewModelScope.launch {
-            movies.value = MovieState.Loading
+            movies.value = MovieState.Loading("Опрашиваю трекеры…")
             try {
-                val out = withContext(Dispatchers.IO) { TorrentSearch.search(query) }
+                var out = withContext(Dispatchers.IO) { TorrentSearch.search(query) }
+                val failed = out.sites.count { it.count == null }
+                val bad = failed >= 2 || (out.results.isEmpty() && failed >= 1)
+                if (bad && ProxyManager.mode == ProxyManager.Mode.AUTO && ProxyManager.active == null) {
+                    AppLog.log("VPN", "Недоступно трекеров: $failed — включаю обход блокировок автоматически")
+                    movies.value = MovieState.Loading("Часть трекеров недоступна — включаю обход блокировок…")
+                    val ok = withContext(Dispatchers.IO) { ProxyManager.findAndActivate("трекеры не отвечают") }
+                    if (ok) {
+                        movies.value = MovieState.Loading("Повторяю поиск через прокси…")
+                        val again = withContext(Dispatchers.IO) { TorrentSearch.search(query) }
+                        if (again.results.size >= out.results.size) out = again
+                    }
+                }
                 movies.value = if (out.sites.all { it.count == null }) {
-                    MovieState.Failed("Ни один трекер не отвечает. Проверьте интернет (часть трекеров может быть заблокирована у провайдера — попробуйте VPN).")
+                    MovieState.Failed("Ни один трекер не отвечает даже через обход блокировок. Откройте вкладку «Журнал» и отправьте его разработчику.")
                 } else {
                     MovieState.Done(out)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AppLog.log("SEARCH", "Ошибка поиска: ${e.javaClass.simpleName} ${e.message}")
                 movies.value = MovieState.Failed("Ошибка поиска: ${e.message ?: "неизвестная"}")
             }
         }

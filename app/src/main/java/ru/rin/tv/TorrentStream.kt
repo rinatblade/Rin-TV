@@ -47,6 +47,34 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     private var server: StreamServer? = null
     private var worker: Thread? = null
     private val dir = File(ctx.cacheDir, "stream")
+    private val alertCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val proxyListener: (ProxyInfo?) -> Unit = { p ->
+        val s = session
+        if (s != null) {
+            try {
+                val sp = SettingsPack()
+                fillProxy(sp, p)
+                s.applySettings(sp)
+                AppLog.log("TORRENT", "Прокси применён к торрент-движку: ${p?.label ?: "выключен"}")
+                alertHandle?.forceReannounce()
+            } catch (e: Throwable) {
+                AppLog.log("TORRENT", "Не удалось применить прокси: ${e.javaClass.simpleName} ${e.message}")
+            }
+        }
+    }
+
+    private fun fillProxy(sp: SettingsPack, p: ProxyInfo?) {
+        if (p != null && p.type == java.net.Proxy.Type.SOCKS) {
+            sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.socks5.swigValue())
+            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), p.host)
+            sp.setInteger(settings_pack.int_types.proxy_port.swigValue(), p.port)
+            sp.setBoolean(settings_pack.bool_types.proxy_peer_connections.swigValue(), true)
+            sp.setBoolean(settings_pack.bool_types.proxy_tracker_connections.swigValue(), true)
+            sp.setBoolean(settings_pack.bool_types.proxy_hostnames.swigValue(), true)
+        } else {
+            sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.none.swigValue())
+        }
+    }
 
     fun start() {
         worker = Thread {
@@ -55,7 +83,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             } catch (e: InterruptedException) {
                 // закрыто пользователем
             } catch (e: Throwable) {
-                if (!closed) state.value = StreamState("", 0f, null, "Ошибка: ${e.message ?: e.javaClass.simpleName}")
+                AppLog.log("TORRENT", "СБОЙ: ${e.javaClass.simpleName}: ${e.message}")
+                if (!closed) state.value = StreamState("", 0f, null, "Ошибка: ${e.message ?: e.javaClass.simpleName}. Подробности во вкладке «Журнал».")
             }
         }.also {
             it.isDaemon = true
@@ -64,10 +93,13 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
     }
 
     private fun fail(msg: String) {
-        state.value = StreamState("", 0f, null, msg)
+        AppLog.log("TORRENT", "ОШИБКА: $msg")
+        state.value = StreamState("", 0f, null, msg + " Подробности во вкладке «Журнал».")
     }
 
     private fun run() {
+        AppLog.log("TORRENT", "Старт: «${r.title}» [${r.site}] хэш=${r.hash} сиды=${r.seeders}")
+        AppLog.log("TORRENT", "Сеть: ${AppLog.networkInfo(ctx)}; обход: ${ProxyManager.status.value}")
         dir.deleteRecursively()
         dir.mkdirs()
 
@@ -78,17 +110,24 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         )
         sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 400)
         sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), 4)
+        // error | storage | tracker | status | dht
+        sp.setInteger(settings_pack.int_types.alert_mask.swigValue(), 0x459)
+        fillProxy(sp, ProxyManager.active)
 
         val s = SessionManager()
         s.addListener(object : AlertListener {
             override fun types(): IntArray? = null
             override fun alert(a: Alert<*>) {
                 try {
+                    val name = a.javaClass.simpleName
                     when (a) {
                         is AddTorrentAlert -> alertHandle = a.handle()
                         is TorrentErrorAlert, is FileErrorAlert, is ListenFailedAlert -> lastProblem = a.message()
                         else -> {}
                     }
+                    val n = (alertCounts[name] ?: 0) + 1
+                    alertCounts[name] = n
+                    if (n <= 12 || n % 100 == 0) AppLog.log("LT", "$name#$n: ${a.message().take(160)}")
                 } catch (e: Exception) {
                     // не мешаем работе сессии
                 }
@@ -96,10 +135,12 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         })
         s.start(SessionParams(sp))
         session = s
+        ProxyManager.listeners.add(proxyListener)
         state.value = StreamState("Подключаюсь к раздаче…", 0f, null)
 
         s.download(r.magnet(), dir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
         val sha = Sha1Hash.parseHex(r.hash)
+        AppLog.log("TORRENT", "Магнет добавлен, жду handle")
 
         var h: TorrentHandle? = null
         val t0 = System.currentTimeMillis()
@@ -114,10 +155,13 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             }
         }
         if (closed || h == null) return
+        AppLog.log("TORRENT", "Handle получен за ${System.currentTimeMillis() - t0} мс")
 
         // Метаданные
         var ti: TorrentInfo? = null
         val t1 = System.currentTimeMillis()
+        var proxyTried = ProxyManager.active != null
+        var lastLog = 0L
         while (!closed && ti == null) {
             val cand = try {
                 h.torrentFile()
@@ -131,10 +175,22 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
                 val peers = st?.numPeers() ?: 0
                 val seeds = st?.numSeeds() ?: 0
                 val sec = (System.currentTimeMillis() - t1) / 1000
+                if (System.currentTimeMillis() - lastLog > 5000) {
+                    lastLog = System.currentTimeMillis()
+                    AppLog.log("TORRENT", "Метаданные: ${sec} с, пиров=$peers, сидов=$seeds")
+                }
+                // Нет пиров — включаем обход блокировок автоматически
+                if (!proxyTried && sec >= 40 && peers == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
+                    proxyTried = true
+                    state.value = StreamState("Нет пиров — включаю обход блокировок…", 0f, null)
+                    AppLog.log("TORRENT", "Нет пиров за ${sec} с — включаю обход блокировок")
+                    ProxyManager.findAndActivate("нет пиров у торрента")
+                    try { h.forceReannounce() } catch (e: Throwable) {}
+                }
                 if (sec > 180) {
                     return fail(
                         "Не удалось получить данные раздачи за 3 минуты (пиров: $peers). " +
-                            "Возможно, трекеры и DHT блокируются провайдером — попробуйте VPN или другую раздачу. ${lastProblem ?: ""}"
+                            "Возможно, трекеры и DHT блокируются провайдером. ${lastProblem ?: ""}"
                     )
                 }
                 state.value = StreamState(
@@ -146,6 +202,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             }
         }
         if (closed || ti == null) return
+        AppLog.log("TORRENT", "Метаданные получены: файлов ${ti.numFiles()}, размер куска ${ti.pieceLength()}")
 
         // Выбор видеофайла
         val fs = ti.files()
@@ -161,6 +218,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
             }
         }
         if (idx < 0) return fail("В этой раздаче нет видеофайла")
+        AppLog.log("TORRENT", "Файл: ${fs.filePath(idx)} (${best / 1048576} МБ)")
 
         val n = fs.numFiles()
         val wanted = Priority.values().filter { it != Priority.IGNORE && it.name != "UNKNOWN" }
@@ -189,20 +247,32 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         // Ждём стартовый буфер (~5 МБ)
         val need = maxOf(3, ((5L shl 20) / pl).toInt()).coerceAtMost(last - first + 1)
         val t2 = System.currentTimeMillis()
+        lastLog = 0L
         while (!closed) {
             var have = 0
             for (k in 0 until need) if (h.havePiece(first + k)) have++
             val st = h.status()
             val speed = st.downloadRate() / 1024
             val peers = st.numPeers()
+            val sec = (System.currentTimeMillis() - t2) / 1000
+            if (System.currentTimeMillis() - lastLog > 5000) {
+                lastLog = System.currentTimeMillis()
+                AppLog.log("TORRENT", "Буфер: $have/$need кусков, пиров=$peers, скорость=${speed} КБ/с, ${sec} с")
+            }
+            if (!proxyTried && sec >= 60 && have == 0 && speed == 0 && ProxyManager.mode == ProxyManager.Mode.AUTO) {
+                proxyTried = true
+                state.value = StreamState("Данные не идут — включаю обход блокировок…", 0f, null)
+                AppLog.log("TORRENT", "Данные не идут за $sec с — включаю обход блокировок")
+                ProxyManager.findAndActivate("данные торрента не идут")
+            }
             state.value = StreamState(
                 "Буферизация ${have * 100 / need}% · пиров: $peers · $speed КБ/с" +
                     (lastProblem?.let { "\n$it" } ?: ""),
                 have.toFloat() / need, null
             )
             if (have >= need) break
-            if (System.currentTimeMillis() - t2 > 180_000) {
-                return fail("Слишком медленная раздача: буфер не набрался. Попробуйте другую раздачу с большим числом сидов.")
+            if (sec > 180) {
+                return fail("Слишком медленная раздача: буфер не набрался.")
             }
             Thread.sleep(500)
         }
@@ -212,6 +282,7 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         val srv = StreamServer(h, file, off, size, pl, last, ext)
         srv.start()
         server = srv
+        AppLog.log("TORRENT", "Буфер готов, локальный сервер на порту ${srv.port}, запускаю плеер")
         state.value = StreamState("Запускаю плеер…", 1f, "http://127.0.0.1:${srv.port}/video.$ext")
     }
 
@@ -221,6 +292,8 @@ class TorrentStreamer(private val ctx: Context, private val r: TorrentResult) {
         worker?.interrupt()
         val srv = server
         val s = session
+        ProxyManager.listeners.remove(proxyListener)
+        AppLog.log("TORRENT", "Закрыто, временные файлы удаляются")
         Thread {
             try { srv?.stop() } catch (e: Exception) {}
             try { s?.stop() } catch (e: Exception) {}

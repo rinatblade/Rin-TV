@@ -12,6 +12,7 @@ import java.util.Locale
 object Trackers {
     val list = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
+        "http://tracker.opentrackr.org:1337/announce",
         "udp://open.tracker.cl:1337/announce",
         "udp://tracker.torrent.eu.org:451/announce",
         "udp://open.stealth.si:80/announce",
@@ -20,7 +21,16 @@ object Trackers {
         "udp://tracker.moeking.me:6969/announce",
         "udp://explodie.org:6969/announce",
         "udp://tracker.dler.org:6969/announce",
-        "udp://opentracker.i2p.rocks:6969/announce"
+        "udp://opentracker.i2p.rocks:6969/announce",
+        "udp://p4p.arenabg.com:1337/announce",
+        "udp://tracker.tiny-vps.com:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "http://tracker.bt4g.com:2095/announce",
+        // российские (RuTracker) трекеры: их раздачи доступны по http
+        "http://bt.t-ru.org/ann?magnet",
+        "http://bt2.t-ru.org/ann?magnet",
+        "http://bt3.t-ru.org/ann?magnet",
+        "http://bt4.t-ru.org/ann?magnet"
     )
 }
 
@@ -167,22 +177,91 @@ object TorrentSearch {
     // ---------------------------------------------------------------- Rutor
 
     private fun rutor(q: String, enc: String): List<TorrentResult>? {
-        val tail = "/search/0/0/000/0/" + enc.replace("+", "%20")
-        val html = firstOk(listOf("http://rutor.info$tail", "http://rutor.is$tail", "https://rutor.info$tail")) ?: return null
+        val e = enc.replace("+", "%20")
         val rowRe = Regex("<tr class=\"(?:gai|tum)\">(.*?)</tr>", RegexOption.DOT_MATCHES_ALL)
         val magnetRe = Regex("magnet:\\?xt=urn:btih:([0-9A-Za-z]{32,40})")
         val titleRe = Regex("<a href=\"/torrent/\\d+/[^\"]*\">(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
         val sizeRe = Regex("<td align=\"right\">([^<]*(?:GB|MB|KB|TB|ГБ|МБ|КБ|ТБ)[^<]*)</td>")
         val seedRe = Regex("class=\"green\"[^>]*>(?:<[^>]+>|&nbsp;|\\s)*(\\d+)")
         val out = ArrayList<TorrentResult>()
-        for (m in rowRe.findAll(html)) {
-            val row = m.groupValues[1]
-            var hash = magnetRe.find(row)?.groupValues?.get(1) ?: continue
+        var any = false
+        for (page in 0..1) {
+            val tail = "/search/$page/0/000/0/$e"
+            val html = firstOk(
+                listOf("http://rutor.info$tail", "http://rutor.is$tail", "https://rutor.info$tail", "https://rutor.is$tail")
+            )
+            if (html == null) {
+                AppLog.log("SEARCH", "Rutor: страница $page недоступна")
+                continue
+            }
+            any = true
+            var n = 0
+            for (m in rowRe.findAll(html)) {
+                val row = m.groupValues[1]
+                var hash = magnetRe.find(row)?.groupValues?.get(1) ?: continue
+                if (hash.length == 32) hash = base32ToHex(hash) ?: continue
+                val title = titleRe.find(row)?.groupValues?.get(1) ?: continue
+                val size = unescape(sizeRe.find(row)?.groupValues?.get(1) ?: "")
+                val seeds = seedRe.find(row)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                out.add(make(title, "Rutor", seeds, size, hash))
+                n++
+            }
+            AppLog.log("SEARCH", "Rutor: страница $page, строк разобрано $n (html ${html.length} симв.)")
+            if (n < 50) break
+        }
+        return if (any) out else null
+    }
+
+    // ---------------------------------------------------------------- BTDigg (поиск по DHT, много русских раздач)
+
+    private fun btdig(q: String, enc: String): List<TorrentResult>? {
+        val html = firstOk(listOf("https://btdig.com/search?q=$enc&order=0")) ?: return null
+        val magnetRe = Regex("magnet:\\?xt=urn:btih:([0-9a-fA-F]{40})")
+        val nameRe = Regex("class=\"torrent_name\"[^>]*>\\s*<a[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+        val sizeRe = Regex("class=\"torrent_size\"[^>]*>(.*?)</span>", RegexOption.DOT_MATCHES_ALL)
+        val out = ArrayList<TorrentResult>()
+        for (blk in html.split("class=\"one_result\"").drop(1)) {
+            val hash = magnetRe.find(blk)?.groupValues?.get(1) ?: continue
+            val name = nameRe.find(blk)?.groupValues?.get(1) ?: continue
+            val size = unescape(sizeRe.find(blk)?.groupValues?.get(1) ?: "")
+            // у DHT-поиска число сидов неизвестно: -1
+            out.add(make(name, "BTDigg (DHT)", -1, size, hash))
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- Jackett / Prowlarr (RuTracker, Kinozal, NNM-Club...)
+
+    private fun torznab(q: String, enc: String): List<TorrentResult>? {
+        val base = Sources.torznabUrl.trim()
+        val key = Sources.torznabKey.trim()
+        if (base.isEmpty()) return null
+        val url = if (base.contains("/api")) {
+            base + (if (base.contains("?")) "&" else "?") + "t=search&q=$enc" +
+                (if (key.isNotEmpty() && !base.contains("apikey=")) "&apikey=$key" else "")
+        } else {
+            base.trimEnd('/') + "/api/v2.0/indexers/all/results/torznab/api?apikey=$key&t=search&q=$enc"
+        }
+        val xml = Net.getText(url, 10_000_000L) ?: return null
+        val itemRe = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL)
+        val out = ArrayList<TorrentResult>()
+        for (m in itemRe.findAll(xml)) {
+            val item = m.groupValues[1]
+            val title = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL).find(item)?.groupValues?.get(1) ?: continue
+            fun attr(name: String) = Regex("name=\"$name\"\\s+value=\"([^\"]*)\"").find(item)?.groupValues?.get(1)
+            var hash = attr("infohash")
+            if (hash.isNullOrBlank()) {
+                val mag = attr("magneturl") ?: Regex("url=\"(magnet:[^\"]+)\"").find(item)?.groupValues?.get(1)
+                hash = mag?.let { Regex("btih:([0-9A-Za-z]{32,40})").find(unescape(it))?.groupValues?.get(1) }
+            }
+            if (hash == null) continue
             if (hash.length == 32) hash = base32ToHex(hash) ?: continue
-            val title = titleRe.find(row)?.groupValues?.get(1) ?: continue
-            val size = unescape(sizeRe.find(row)?.groupValues?.get(1) ?: "")
-            val seeds = seedRe.find(row)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            out.add(make(title, "Rutor", seeds, size, hash))
+            if (hash.length != 40) continue
+            val seeds = attr("seeders")?.toIntOrNull() ?: 0
+            val size = Regex("<size>(\\d+)</size>").find(item)?.groupValues?.get(1)?.toLongOrNull()?.let { fmtSize(it) } ?: ""
+            val indexer = Regex("<jackettindexer[^>]*>(.*?)</jackettindexer>").find(item)?.groupValues?.get(1)?.let { unescape(it) }
+            val site = "Jackett" + (if (!indexer.isNullOrBlank()) " · $indexer" else "")
+            out.add(make(title.removePrefix("<![CDATA[").removeSuffix("]]>"), site, seeds, size, hash))
         }
         return out
     }
@@ -207,27 +286,39 @@ object TorrentSearch {
     suspend fun search(query: String): MovieOutcome = coroutineScope {
         val q = query.trim()
         val enc = URLEncoder.encode(q, "UTF-8")
-        val sources = listOf<Pair<String, () -> List<TorrentResult>?>>(
-            "YTS" to { yts(q, enc) },
-            "The Pirate Bay" to { apibay(q, enc) },
-            "Rutor" to { rutor(q, enc) },
-            "Nyaa" to { nyaa(q, enc) }
-        )
+        val sources = ArrayList<Pair<String, () -> List<TorrentResult>?>>()
+        sources.add("YTS" to { yts(q, enc) })
+        sources.add("The Pirate Bay" to { apibay(q, enc) })
+        sources.add("Rutor" to { rutor(q, enc) })
+        sources.add("BTDigg" to { btdig(q, enc) })
+        sources.add("Nyaa" to { nyaa(q, enc) })
+        if (Sources.torznabUrl.isNotBlank()) sources.add("Jackett" to { torznab(q, enc) })
+
+        AppLog.log("SEARCH", "Фильм: «$q», источников: ${sources.size}, прокси: ${ProxyManager.status.value}")
         val parts = sources.map { (name, f) ->
             async(Dispatchers.IO) {
-                name to try {
+                val t0 = System.currentTimeMillis()
+                val r = try {
                     f()
                 } catch (e: Exception) {
+                    AppLog.log("SEARCH", "$name: сбой разбора: ${e.javaClass.simpleName} ${e.message?.take(100) ?: ""}")
                     null
                 }
+                AppLog.log("SEARCH", "$name: ${r?.size?.toString() ?: "недоступен"} за ${System.currentTimeMillis() - t0} мс")
+                name to r
             }
         }.awaitAll()
 
         val sites = parts.map { SiteStatus(it.first, it.second?.size) }
         val all = parts.flatMap { it.second ?: emptyList() }
-            .filter { it.hash.length == 40 && it.seeders > 0 }
+            .filter { it.hash.length == 40 && it.seeders != 0 }
             .distinctBy { it.hash }
-            .sortedWith(compareByDescending<TorrentResult> { it.seeders.coerceAtMost(500) / 50 }.thenByDescending { it.quality }.thenByDescending { it.seeders })
+            .sortedWith(
+                compareByDescending<TorrentResult> { maxOf(it.seeders, 0).coerceAtMost(500) / 50 }
+                    .thenByDescending { it.quality }
+                    .thenByDescending { it.seeders }
+            )
+        AppLog.log("SEARCH", "Итого раздач: ${all.size}")
         MovieOutcome(all, sites)
     }
 }

@@ -76,6 +76,10 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
 
             override fun onPlayerError(e: PlaybackException) {
                 errCode = e.errorCodeName
+                AppLog.log(
+                    "PLAYER",
+                    "Ошибка воспроизведения ${e.errorCodeName}: ${e.message?.take(120)}; причина: ${e.cause?.javaClass?.simpleName} ${e.cause?.message?.take(120)}"
+                )
                 error = true
                 buffering = false
             }
@@ -117,6 +121,7 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         buffering = true
         qualities = emptyList()
         curHeight = 0
+        AppLog.log("PLAYER", "Открываю: ${list[idx].channel.name} (${list[idx].channel.url.substringAfter("://").take(60)})")
         player.setMediaItem(MediaItem.fromUri(list[idx].channel.url))
         player.prepare()
         player.playWhenReady = true

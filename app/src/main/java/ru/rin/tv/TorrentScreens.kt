@@ -31,6 +31,7 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var qf by rememberSaveable { mutableStateOf("all") }
     val state by vm.movies.collectAsState()
+    val net by ProxyManager.status.collectAsState()
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -61,7 +62,7 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
             is MovieState.Idle -> item {
                 Text(
                     "Введите название фильма, и приложение найдёт раздачи на нескольких трекерах " +
-                        "(YTS, The Pirate Bay, Rutor, Nyaa). Выберите нужный формат: фильм будет " +
+                        "(YTS, The Pirate Bay, Rutor, BTDigg, Nyaa, а также Jackett/Prowlarr, если подключён). Выберите нужный формат: фильм будет " +
                         "загружаться потоком, а смотреть его можно сразу, без полного скачивания. " +
                         "Лучше брать раздачи с большим числом сидов 👤 — так буферизация быстрее.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -69,7 +70,7 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
             }
             is MovieState.Loading -> item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Опрашиваю трекеры…")
+                    Text(s.message)
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
@@ -77,7 +78,7 @@ fun MoviesScreen(vm: MainViewModel, onWatch: (TorrentResult) -> Unit) {
             is MovieState.Done -> {
                 item {
                     Text(
-                        s.outcome.sites.joinToString("  ·  ") {
+                        "Сеть: " + net + "\n" + s.outcome.sites.joinToString("  ·  ") {
                             "${it.site}: " + (it.count?.toString() ?: "недоступен")
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -146,7 +147,7 @@ private fun TorrentRow(t: TorrentResult, onClick: () -> Unit) {
                     )
                 }
                 Text("💾 ${t.sizeText.ifBlank { "?" }}", style = MaterialTheme.typography.bodySmall)
-                Text("👤 ${t.seeders}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                Text("👤 ${if (t.seeders < 0) "?" else t.seeders.toString()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 Text("🌐 ${t.site}", style = MaterialTheme.typography.bodySmall)
             }
             if (t.tags.isNotEmpty()) {

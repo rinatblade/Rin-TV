@@ -23,6 +23,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ProxyManager.init(applicationContext)
+        AppLog.log("APP", "Запуск. Сеть: ${AppLog.networkInfo(this)}")
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT)
@@ -76,18 +78,19 @@ private fun Root(vm: MainViewModel) {
                     1 -> SearchScreen(vm)
                     2 -> MoviesScreen(vm) { stream = it }
                     3 -> PlaylistsScreen(vm)
-                    else -> StyleScreen(vm)
+                    4 -> StyleScreen(vm)
+                    else -> LogScreen()
                 }
             }
 
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "🎬" to "Фильмы", "📋" to "Плейлисты", "🎨" to "Стиль")
+                val items = listOf("📺" to "Смотреть", "🔍" to "Поиск", "🎬" to "Фильмы", "📋" to "Плейлисты", "🎨" to "Стиль", "🛠" to "Журнал")
                 items.forEachIndexed { i, (icon, label) ->
                     NavigationBarItem(
                         selected = tab == i,
                         onClick = { tab = i },
                         icon = { Text(icon, fontSize = 20.sp) },
-                        label = { Text(label, maxLines = 1) }
+                        label = { Text(label, maxLines = 1, fontSize = 10.sp) }
                     )
                 }
             }
