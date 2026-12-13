@@ -56,7 +56,7 @@ fun LogScreen() {
                         items(ProxyManager.Mode.values().toList()) { m ->
                             FilterChip(
                                 selected = mode == m,
-                                onClick = { ProxyManager.setMode(m) },
+                                onClick = { ProxyManager.changeMode(m) },
                                 label = { Text(m.title) }
                             )
                         }

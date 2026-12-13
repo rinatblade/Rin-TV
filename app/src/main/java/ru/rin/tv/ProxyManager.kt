@@ -93,7 +93,7 @@ object ProxyManager {
         return ProxyInfo(type, host, port)
     }
 
-    fun setMode(m: Mode) {
+    fun changeMode(m: Mode) {
         mode = m
         modeFlow.value = m
         prefs?.edit()?.putString("mode", m.name)?.apply()
