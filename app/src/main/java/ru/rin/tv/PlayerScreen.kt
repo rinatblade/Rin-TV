@@ -39,6 +39,19 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
+import android.content.Context
+import android.media.AudioManager
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.sp
 
 private fun qualityLabel(h: Int): String = when {
     h == 0 -> "Авто"
@@ -46,6 +59,53 @@ private fun qualityLabel(h: Int): String = when {
     h >= 1080 -> "${h}p · Full HD"
     h >= 720 -> "${h}p · HD"
     else -> "${h}p"
+}
+
+@Composable
+private fun CircleBtn(glyph: String, size: Int, onClick: () -> Unit) {
+    Box(
+        Modifier.size(size.dp).clip(CircleShape).background(Color(0xAA000000)).clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) { Text(glyph, color = Color.White, fontSize = (size * 0.45f).sp) }
+}
+
+/** Вертикальный ползунок: вверх — больше, вниз — меньше. */
+@Composable
+private fun VSlider(value: Float, icon: String, modifier: Modifier, onChange: (Float) -> Unit) {
+    var h by remember { mutableIntStateOf(1) }
+    Column(
+        modifier
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color(0x88000000))
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(icon, fontSize = 18.sp)
+        Box(
+            Modifier
+                .width(38.dp)
+                .height(170.dp)
+                .onSizeChanged { h = it.height.coerceAtLeast(1) }
+                .pointerInput(Unit) {
+                    detectTapGestures { o -> onChange(1f - (o.y / h).coerceIn(0f, 1f)) }
+                }
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures { c, _ ->
+                        c.consume()
+                        onChange(1f - (c.position.y / h).coerceIn(0f, 1f))
+                    }
+                },
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Box(Modifier.width(8.dp).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(Color(0x55FFFFFF)))
+            Box(
+                Modifier.width(8.dp).fillMaxHeight(value.coerceIn(0f, 1f))
+                    .clip(RoundedCornerShape(4.dp)).background(Color.White)
+            )
+        }
+        Text("${(value * 100).toInt()}", color = Color.White, fontSize = 11.sp)
+    }
 }
 
 class TrackOpt(val label: String, val group: Tracks.Group?, val index: Int, val selected: Boolean, val supported: Boolean)
@@ -132,6 +192,23 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
     var showAudio by remember { mutableStateOf(false) }
     var showPlayers by remember { mutableStateOf(false) }
     var external by remember { mutableStateOf(false) }
+    var playing by remember { mutableStateOf(true) }
+    var tick by remember { mutableIntStateOf(0) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
+    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
+    val audio = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    var volume by remember {
+        mutableFloatStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1))
+    }
+    var brightness by remember {
+        val cur = (ctx as? Activity)?.window?.attributes?.screenBrightness ?: -1f
+        val v = if (cur >= 0f) cur else try {
+            android.provider.Settings.System.getInt(ctx.contentResolver, android.provider.Settings.System.SCREEN_BRIGHTNESS) / 255f
+        } catch (e: Exception) { 0.5f }
+        mutableFloatStateOf(v.coerceIn(0.02f, 1f))
+    }
     var prefPlayer by remember { mutableStateOf(ExternalPlayers.preferred(ctx)) }
 
     val player = remember {
@@ -162,6 +239,10 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
 
     DisposableEffect(player) {
         val l = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                playing = playWhenReady
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) error = false
@@ -245,6 +326,24 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         player.playWhenReady = true
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            (ctx as? Activity)?.window?.let {
+                val a = it.attributes
+                a.screenBrightness = android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                it.attributes = a
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
+            delay(700)
+        }
+    }
+
     LaunchedEffect(player) {
         while (true) {
             if (!dragging) {
@@ -257,7 +356,7 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         }
     }
 
-    LaunchedEffect(showUi, idx, showQuality, dragging) {
+    LaunchedEffect(showUi, idx, showQuality, dragging, tick) {
         if (showUi && !showQuality && !dragging) {
             delay(4500)
             showUi = false
@@ -331,7 +430,13 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { boxSize = it }
+                .graphicsLayer {
+                    scaleX = zoom; scaleY = zoom
+                    translationX = panX; translationY = panY
+                },
             factory = { c ->
                 PlayerView(c).apply {
                     useController = false
@@ -345,11 +450,37 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { showUi = !showUi }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { showUi = !showUi },
+                        onDoubleTap = { zoom = 1f; panX = 0f; panY = 0f }
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, z, _ ->
+                        val nz = (zoom * z).coerceIn(1f, 5f)
+                        zoom = nz
+                        if (nz <= 1.01f) {
+                            panX = 0f; panY = 0f
+                        } else {
+                            val mx = boxSize.width * (nz - 1f) / 2f
+                            val my = boxSize.height * (nz - 1f) / 2f
+                            panX = (panX + pan.x * nz).coerceIn(-mx, mx)
+                            panY = (panY + pan.y * nz).coerceIn(-my, my)
+                        }
+                    }
+                }
         )
+
+        if (zoom > 1.01f) {
+            Text(
+                "×%.1f · двойное касание — сброс".format(zoom),
+                color = Color.White,
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp)
+                    .clip(RoundedCornerShape(10.dp)).background(Color(0x88000000)).padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
 
         if (external) {
             Column(
@@ -370,7 +501,7 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
         }
 
         if (buffering && !error && !external) {
-            CircularProgressIndicator(Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.primary)
+            CircularProgressIndicator(Modifier.align(Alignment.Center).offset(y = 96.dp), color = MaterialTheme.colorScheme.primary)
         }
 
         if (error && !external) {
@@ -403,6 +534,41 @@ fun PlayerScreen(list: List<Entry>, start: Int, onClose: () -> Unit) {
                     }) { Text("Повторить") }
                     Button(onClick = { go(1) }) { Text("Следующий канал") }
                 }
+            }
+        }
+
+        if (showUi && list.isNotEmpty() && !error && !external) {
+            Row(
+                Modifier.align(Alignment.Center),
+                horizontalArrangement = Arrangement.spacedBy(28.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircleBtn("⏹", 56) { AppLog.log("PLAYER", "Стоп"); player.stop(); onClose() }
+                CircleBtn(if (playing) "⏸" else "▶", 76) {
+                    if (player.playWhenReady) player.pause() else player.play()
+                    tick++
+                }
+            }
+            VSlider(
+                brightness, "☀",
+                Modifier.align(Alignment.CenterStart).padding(start = 14.dp)
+            ) { v ->
+                brightness = v.coerceIn(0.02f, 1f)
+                (ctx as? Activity)?.window?.let { w ->
+                    val a = w.attributes
+                    a.screenBrightness = brightness
+                    w.attributes = a
+                }
+                tick++
+            }
+            VSlider(
+                volume, if (volume <= 0.01f) "🔇" else "🔊",
+                Modifier.align(Alignment.CenterEnd).padding(end = 14.dp)
+            ) { v ->
+                volume = v.coerceIn(0f, 1f)
+                val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(volume * max), 0)
+                tick++
             }
         }
 
